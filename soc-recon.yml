@@ -1,0 +1,439 @@
+---
+- name: SOC recon — summary, findings, and full raw data
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    soc_report_dir: /var/tmp/soc-recon
+    soc_controller_dir: ./soc-recon
+    soc_interesting_pkg_regex: >-
+      ^(openssh|telnet|netcat|\bnc\b|nmap|masscan|hydra|hashcat|aircrack|
+      ffuf|sqlmap|metasploit|proxychains|docker|containerd|docker-compose|
+      ufw|nftables|iptables|fail2ban|auditd|apparmor|selinux|sudo|polkit|
+      cron|at\b|chrony|ntp|systemd|linux-image|linux-headers|wireguard|
+      openvpn|tcpdump|wireshark|tcpflow|socat|rsync|samba|nfs|rpcbind|
+      avahi|bluetooth|cups|caido|claude-desktop|interactsh|inetutils-telnet)
+    soc_expected_ports: [22, 53, 80, 443, 5353, 1900]
+
+  tasks:
+    - name: Create report directory on target
+      ansible.builtin.file:
+        path: "{{ soc_report_dir }}"
+        state: directory
+        mode: "0700"
+
+    # ============================================================
+    # RAW GATHER
+    # ============================================================
+
+    - name: Listening sockets
+      ansible.builtin.command: ss -tulpnH
+      register: soc_ss
+      changed_when: false
+      failed_when: false
+
+    - name: Established connections
+      ansible.builtin.command: ss -tnp state established
+      register: soc_ss_est
+      changed_when: false
+      failed_when: false
+
+    - name: UFW status verbose
+      ansible.builtin.command: ufw status verbose
+      register: soc_ufw_status
+      changed_when: false
+      failed_when: false
+
+    - name: UFW status numbered
+      ansible.builtin.command: ufw status numbered
+      register: soc_ufw_numbered
+      changed_when: false
+      failed_when: false
+
+    - name: UFW user rules only (skip stock boilerplate)
+      ansible.builtin.shell: |
+        for f in /etc/ufw/user.rules /etc/ufw/user6.rules /etc/ufw/ufw.conf /etc/default/ufw; do
+          [ -f "$f" ] && echo "### $f" && cat "$f"
+        done
+      register: soc_ufw_user_rules
+      changed_when: false
+      failed_when: false
+
+    - name: Package count
+      ansible.builtin.shell: |
+        if command -v dpkg-query >/dev/null; then dpkg -l 2>/dev/null | grep -c '^ii'
+        elif command -v rpm >/dev/null; then rpm -qa 2>/dev/null | wc -l
+        else echo 0; fi
+      register: soc_pkg_count
+      changed_when: false
+      failed_when: false
+
+    - name: Interesting packages
+      ansible.builtin.shell: |
+        if command -v dpkg-query >/dev/null; then
+          dpkg-query -W -f='${Package}\t${Version}\t${Status}\n'
+        elif command -v rpm >/dev/null; then
+          rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\tinstalled\n'
+        fi | grep -Ei '{{ soc_interesting_pkg_regex }}' || true
+      register: soc_interesting_pkgs
+      changed_when: false
+      failed_when: false
+
+    - name: Full package list (own file)
+      ansible.builtin.shell: |
+        if command -v dpkg-query >/dev/null; then
+          dpkg-query -W -f='${Package}\t${Version}\t${Status}\n'
+        elif command -v rpm >/dev/null; then
+          rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\n'
+        fi
+      register: soc_all_pkgs
+      changed_when: false
+      failed_when: false
+
+    - name: Snap packages
+      ansible.builtin.command: snap list
+      register: soc_snap
+      changed_when: false
+      failed_when: false
+
+    - name: Docker containers
+      ansible.builtin.command: >-
+        docker ps -a --no-trunc
+        --format '{{ '{{' }}.ID{{ '}}' }}\t{{ '{{' }}.Names{{ '}}' }}\t{{ '{{' }}.Image{{ '}}' }}\t{{ '{{' }}.Status{{ '}}' }}\t{{ '{{' }}.Ports{{ '}}' }}'
+      register: soc_docker_ps
+      changed_when: false
+      failed_when: false
+
+    - name: Docker privileged containers / mounts
+      ansible.builtin.shell: |
+        docker ps -q 2>/dev/null | while read c; do
+          p=$(docker inspect -f '{{ '{{' }}.HostConfig.Privileged{{ '}}' }}' "$c" 2>/dev/null)
+          s=$(docker inspect -f '{{ '{{' }}range .Mounts{{ '}}' }}{{ '{{' }}.Source{{ '}}' }}:{{ '{{' }}.Destination{{ '}}' }} {{ '{{' }}end{{ '}}' }}' "$c" 2>/dev/null)
+          n=$(docker inspect -f '{{ '{{' }}.Name{{ '}}' }}' "$c" 2>/dev/null)
+          echo "$n privileged=$p mounts=$s"
+        done || true
+      register: soc_docker_priv
+      changed_when: false
+      failed_when: false
+
+    - name: Docker networks
+      ansible.builtin.command: docker network ls
+      register: soc_docker_nets
+      changed_when: false
+      failed_when: false
+
+    - name: Systemd enabled units
+      ansible.builtin.command: systemctl list-unit-files --state=enabled --no-pager
+      register: soc_systemd_enabled
+      changed_when: false
+      failed_when: false
+
+    - name: Systemd failed units
+      ansible.builtin.command: systemctl --failed --no-pager
+      register: soc_systemd_failed
+      changed_when: false
+      failed_when: false
+
+    - name: Cron (all users + system)
+      ansible.builtin.shell: |
+        for u in $(cut -f1 -d: /etc/passwd); do
+          crontab -l -u "$u" 2>/dev/null | sed "s/^/$u: /"
+        done
+        echo "### /etc/crontab"; cat /etc/crontab 2>/dev/null
+        echo "### /etc/cron.d"
+        for f in /etc/cron.d/*; do [ -f "$f" ] && echo "## $f" && cat "$f"; done
+      register: soc_cron
+      changed_when: false
+      failed_when: false
+
+    - name: SUID/SGID binaries
+      ansible.builtin.command: find / -xdev -perm /6000 -type f
+      register: soc_suid
+      changed_when: false
+      failed_when: false
+
+    - name: Sudoers entries
+      ansible.builtin.shell: |
+        grep -Rhv '^\s*#' /etc/sudoers /etc/sudoers.d 2>/dev/null | grep -v '^\s*$' || true
+      register: soc_sudoers
+      changed_when: false
+      failed_when: false
+
+    - name: SSHD effective config
+      ansible.builtin.shell: |
+        sshd -T 2>/dev/null | grep -Ei '^(port|permitrootlogin|passwordauthentication|pubkeyauthentication|allowusers|allowgroups|permitemptypasswords|maxauthtries)' || true
+      register: soc_sshd
+      changed_when: false
+      failed_when: false
+
+    - name: Authorized keys (all users)
+      ansible.builtin.shell: |
+        for h in /root /home/*; do
+          [ -f "$h/.ssh/authorized_keys" ] && echo "### $h/.ssh/authorized_keys" && cat "$h/.ssh/authorized_keys"
+        done || true
+      register: soc_authorized_keys
+      changed_when: false
+      failed_when: false
+
+    - name: Recent logins
+      ansible.builtin.command: last -n 25
+      register: soc_last
+      changed_when: false
+      failed_when: false
+
+    # FIXED: block scalar so `awk -F: ` isn't parsed as a YAML mapping
+    - name: Users with shells
+      ansible.builtin.shell: |
+        awk -F: '$7 !~ /(nologin|false)$/ {print $1":"$3":"$6":"$7}' /etc/passwd
+      register: soc_users
+      changed_when: false
+      failed_when: false
+
+    - name: Kernel version
+      ansible.builtin.command: uname -a
+      register: soc_uname
+      changed_when: false
+
+    # ============================================================
+    # FINDINGS  (one set_fact per finding — preserves list type)
+    # ============================================================
+
+    - name: Initialize findings list
+      ansible.builtin.set_fact:
+        soc_findings: []
+
+    - name: Finding — rpcbind exposed
+      ansible.builtin.set_fact:
+        soc_findings: "{{ soc_findings + ['rpcbind listening on 0.0.0.0/:: port 111 (exposed RPC)'] }}"
+      when: soc_ss.stdout is search('0\.0\.0\.0:111|\[::\]:111')
+
+    - name: Finding — interactsh client running
+      ansible.builtin.set_fact:
+        soc_findings: "{{ soc_findings + ['interactsh OOB-interaction client has an established connection'] }}"
+      when: soc_ss_est.stdout is search('interactsh')
+
+    - name: Finding — UFW active with no allow rules
+      ansible.builtin.set_fact:
+        soc_findings: "{{ soc_findings + ['UFW active with default-deny and no ALLOW rules (correct posture)'] }}"
+      when:
+        - "soc_ufw_status.stdout is search('Status: active')"
+        - "'ALLOW' not in soc_ufw_status.stdout"
+
+    - name: Finding — UFW inactive
+      ansible.builtin.set_fact:
+        soc_findings: "{{ soc_findings + ['UFW is INACTIVE'] }}"
+      when: "soc_ufw_status.stdout is search('Status: inactive')"
+
+    - name: Finding — dual-use / pentest tooling
+      ansible.builtin.set_fact:
+        soc_findings: "{{ soc_findings + ['Dual-use / pentest tooling installed: ' ~ _danger] }}"
+      vars:
+        _danger: >-
+          {{ soc_interesting_pkgs.stdout_lines
+             | select('search', '(?i)(telnet|netcat|ncat|hydra|hashcat|aircrack|nmap|masscan|metasploit|sqlmap|interactsh|caido|proxychains)')
+             | map('regex_replace', '\\t.*', '')
+             | list | join(', ') }}
+      when: _danger | length > 0
+
+    - name: Finding — residual config files of removed packages
+      ansible.builtin.set_fact:
+        soc_findings: "{{ soc_findings + ['Residual config of removed packages: ' ~ _removed] }}"
+      vars:
+        _removed: >-
+          {{ soc_all_pkgs.stdout_lines
+             | select('search', 'deinstall ok config-files')
+             | map('regex_replace', '\\t.*', '')
+             | list | join(', ') }}
+      when: _removed | length > 0
+
+    - name: Finding — privileged docker container
+      ansible.builtin.set_fact:
+        soc_findings: "{{ soc_findings + ['Docker: at least one privileged container running'] }}"
+      when: soc_docker_priv.stdout is search('privileged=true')
+
+    - name: Finding — docker.sock mounted in container
+      ansible.builtin.set_fact:
+        soc_findings: "{{ soc_findings + ['Docker: container has docker.sock mounted (host takeover risk)'] }}"
+      when: soc_docker_priv.stdout is search('docker\.sock')
+
+    - name: Finding — sshd password auth enabled
+      ansible.builtin.set_fact:
+        soc_findings: "{{ soc_findings + ['sshd: password authentication enabled'] }}"
+      when: soc_sshd.stdout is search('(?i)passwordauthentication yes')
+
+    - name: Finding — sshd PermitRootLogin yes
+      ansible.builtin.set_fact:
+        soc_findings: "{{ soc_findings + ['sshd: PermitRootLogin yes'] }}"
+      when: soc_sshd.stdout is search('(?i)permitrootlogin yes')
+
+    - name: Finding — unexpected public listener (per line)
+      ansible.builtin.set_fact:
+        soc_findings: "{{ soc_findings + ['Unexpected public listener on port ' ~ _port ~ ' (' ~ _proto ~ ')'] }}"
+      vars:
+        _parts: "{{ item.split() }}"
+        _proto: "{{ _parts[0] }}"
+        _addr: "{{ _parts[4] if _parts | length > 4 else '' }}"
+        _port: "{{ _addr.split(':')[-1] | int(default=0) }}"
+      loop: "{{ soc_ss.stdout_lines }}"
+      when:
+        - _parts | length >= 5
+        - _proto in ['tcp', 'udp']
+        - _addr.startswith('0.0.0.0') or _addr.startswith('[::]')
+        - _port | int not in soc_expected_ports
+        - _port | int != 111
+
+    # ============================================================
+    # WRITE REPORTS
+    # ============================================================
+
+    - name: Write SUMMARY report (one screen)
+      ansible.builtin.copy:
+        dest: "{{ soc_report_dir }}/{{ inventory_hostname }}.summary.txt"
+        mode: "0600"
+        content: |
+          ===== SOC RECON SUMMARY: {{ inventory_hostname }} =====
+          Host:      {{ ansible_host | default(inventory_hostname) }}
+          Collected: {{ ansible_date_time.iso8601 }}
+          OS:        {{ ansible_distribution }} {{ ansible_distribution_version }} ({{ ansible_kernel }})
+          Packages:  {{ soc_pkg_count.stdout | default('?') | trim }} installed
+
+          ---------- FINDINGS ({{ soc_findings | length }}) ----------
+          {% for item in soc_findings %}
+          - {{ item }}
+          {% else %}
+          - (no heuristic findings)
+          {% endfor %}
+
+          ---------- OPEN PORTS ----------
+          {% for line in soc_ss.stdout_lines | default([]) %}
+          {{ line }}
+          {% endfor %}
+
+          ---------- UFW ----------
+          {{ soc_ufw_status.stdout | default('(ufw not available)') }}
+
+          ---------- INTERESTING PACKAGES ----------
+          {% for line in soc_interesting_pkgs.stdout_lines | default([]) %}
+          {{ line }}
+          {% endfor %}
+
+          Full raw data: {{ inventory_hostname }}.full.txt
+          Machine-readable: {{ inventory_hostname }}.json
+
+    - name: Write FULL raw report (appendix)
+      ansible.builtin.copy:
+        dest: "{{ soc_report_dir }}/{{ inventory_hostname }}.full.txt"
+        mode: "0600"
+        content: |
+          ===== SOC RECON FULL: {{ inventory_hostname }} =====
+          Collected: {{ ansible_date_time.iso8601 }}
+
+          ## UNAME
+          {{ soc_uname.stdout | default('') }}
+
+          ## LISTENING SOCKETS
+          {{ soc_ss.stdout | default('') }}
+
+          ## ESTABLISHED CONNECTIONS
+          {{ soc_ss_est.stdout | default('') }}
+
+          ## UFW STATUS
+          {{ soc_ufw_status.stdout | default('') }}
+
+          ## UFW NUMBERED
+          {{ soc_ufw_numbered.stdout | default('') }}
+
+          ## UFW USER RULES + CONFIG
+          {{ soc_ufw_user_rules.stdout | default('') }}
+
+          ## INTERESTING PACKAGES
+          {{ soc_interesting_pkgs.stdout | default('') }}
+
+          ## SNAP
+          {{ soc_snap.stdout | default('') }}
+
+          ## DOCKER PS
+          {{ soc_docker_ps.stdout | default('') }}
+
+          ## DOCKER PRIVILEGED / MOUNTS
+          {{ soc_docker_priv.stdout | default('') }}
+
+          ## DOCKER NETWORKS
+          {{ soc_docker_nets.stdout | default('') }}
+
+          ## SYSTEMD ENABLED
+          {{ soc_systemd_enabled.stdout | default('') }}
+
+          ## SYSTEMD FAILED
+          {{ soc_systemd_failed.stdout | default('') }}
+
+          ## CRON
+          {{ soc_cron.stdout | default('') }}
+
+          ## SUID/SGID
+          {{ soc_suid.stdout | default('') }}
+
+          ## SUDOERS
+          {{ soc_sudoers.stdout | default('') }}
+
+          ## SSHD EFFECTIVE CONFIG
+          {{ soc_sshd.stdout | default('') }}
+
+          ## AUTHORIZED KEYS
+          {{ soc_authorized_keys.stdout | default('') }}
+
+          ## USERS WITH SHELLS
+          {{ soc_users.stdout | default('') }}
+
+          ## RECENT LOGINS
+          {{ soc_last.stdout | default('') }}
+
+    - name: Write FULL package list (own file, never in summary)
+      ansible.builtin.copy:
+        dest: "{{ soc_report_dir }}/{{ inventory_hostname }}.packages.txt"
+        mode: "0600"
+        content: "{{ soc_all_pkgs.stdout | default('') }}"
+
+    - name: Write JSON report
+      ansible.builtin.copy:
+        dest: "{{ soc_report_dir }}/{{ inventory_hostname }}.json"
+        mode: "0600"
+        content: |
+          {
+            "host": {{ inventory_hostname | to_json }},
+            "address": {{ ansible_host | default(inventory_hostname) | to_json }},
+            "collected": {{ ansible_date_time.iso8601 | to_json }},
+            "os": {{ (ansible_distribution ~ ' ' ~ ansible_distribution_version) | to_json }},
+            "kernel": {{ ansible_kernel | to_json }},
+            "package_count": {{ soc_pkg_count.stdout | default('0') | trim | int }},
+            "findings": {{ soc_findings | to_json }},
+            "listening_sockets": {{ soc_ss.stdout_lines | default([]) | to_json }},
+            "established_connections": {{ soc_ss_est.stdout_lines | default([]) | to_json }},
+            "ufw_status": {{ soc_ufw_status.stdout | default('') | to_json }},
+            "interesting_packages": {{ soc_interesting_pkgs.stdout_lines | default([]) | to_json }},
+            "docker_privileged": {{ soc_docker_priv.stdout_lines | default([]) | to_json }},
+            "systemd_failed": {{ soc_systemd_failed.stdout_lines | default([]) | to_json }}
+          }
+
+    # ============================================================
+    # FETCH + CONSOLE SUMMARY
+    # ============================================================
+
+    - name: Fetch reports to controller
+      ansible.builtin.fetch:
+        src: "{{ soc_report_dir }}/{{ inventory_hostname }}.{{ item }}"
+        dest: "{{ soc_controller_dir }}/{{ inventory_hostname }}.{{ item }}"
+        flat: true
+      loop:
+        - summary.txt
+        - full.txt
+        - packages.txt
+        - json
+
+    - name: Print summary to console
+      ansible.builtin.debug:
+        msg:
+          - "=== {{ inventory_hostname }} ==="
+          - "Findings: {{ soc_findings | length }}"
+          - "{{ soc_findings if soc_findings | length > 0 else ['(none)'] }}"
+          - "Summary file: {{ soc_controller_dir }}/{{ inventory_hostname }}.summary.txt"
